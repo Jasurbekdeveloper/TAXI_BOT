@@ -60,12 +60,9 @@ def _passenger_kb():
     ])
 
 
-DRIVER_INFO = (
-    "🚕 <b>Haydovchilar uchun</b>\n\n"
-    "Yo'lovchi e'lonlari yopiq haydovchilar guruhlariga yig'iladi — har e'lon yo'nalish hashtagi bilan "
-    "(masalan <code>#Toshkent_Termiz</code>).\n\n"
-    "Akkauntingizni ulasangiz, e'loningizni o'zingiz a'zo bo'lgan guruhlarga avtomatik tarqatish mumkin. "
-    "Guruhga qo'shilish va ruxsat uchun admin bilan bog'laning."
+DRIVER_BROADCAST = (
+    "🚀 <b>E'lon tarqatish</b>: akkauntingizni ulasangiz, e'loningiz siz a'zo bo'lgan guruhlarga avtomatik "
+    "chiqadi. Pastdagi kabinetdan boshlang 👇"
 )
 
 
@@ -136,11 +133,38 @@ def _clean(text: str) -> str:
 
 # ---------- Boshlash ----------
 @router.message(CommandStart())
-async def on_start(msg: Message, command: CommandObject, state: FSMContext, bot: Bot):
+async def on_start(msg: Message, command: CommandObject, state: FSMContext, bot: Bot,
+                   is_new_user: bool = False):
     await state.clear()
+    if is_new_user:
+        from services import sources
+        sources.record(msg.from_user.id, command.args)
+    if command.args and command.args.startswith("src_"):     # reklama manbasi: oddiy /start kabi davom etadi
+        command = CommandObject(prefix=command.prefix, command=command.command, mention=command.mention, args=None)
     if command.args == "order":         # deep link ?start=order — to'g'ridan-to'g'ri buyurtma
         await _begin(msg, state)
         return
+    from services import onboarding, referral
+    if command.args == "driver":         # ?start=driver (yopiq guruh eslatmasi, video QR) — kabinetga
+        from handlers import driver_cabinet
+        userstore.set_role(msg.from_user.id, "driver")
+        await driver_cabinet.show_menu(msg, msg.from_user.id)
+        await onboarding.welcome_once(bot, msg.from_user.id)
+        return
+    if referral.parse(command.args) is not None:     # ?start=ref_<id> — haydovchi taklif havolasi
+        from handlers import driver_cabinet
+        uid = msg.from_user.id
+        if referral.register(uid, command.args, is_new_user):
+            from database import crud
+            days = crud.get_setting("welcome_days")
+            await msg.answer("👋 Assalomu alaykum! Sizni tanishingiz taklif qildi.\n\n"
+                             + (f"🎁 Akkauntingizni ulasangiz, <b>{days} kun bepul rassilka</b> ochiladi."
+                                if days > 0 else ""), parse_mode="HTML")
+        if userstore.get_role(uid) != "passenger":
+            userstore.set_role(uid, "driver")
+            await driver_cabinet.show_menu(msg, uid)
+            await onboarding.welcome_once(bot, uid)
+            return
     text = "Assalomu alaykum! 🚕\nSiz kimsiz?"
     if await admin.is_admin(bot, msg.from_user.id):
         text += "\n\nBoshqaruv: /admin · /menu · /help"
@@ -172,14 +196,18 @@ async def on_role_passenger(cb: CallbackQuery, state: FSMContext):
 
 
 @router.callback_query(F.data == "role:driver")
-async def on_role_driver(cb: CallbackQuery, state: FSMContext):
+async def on_role_driver(cb: CallbackQuery, state: FSMContext, bot: Bot):
     from handlers import driver_cabinet
+    from handlers.common import contact_button
+    from services import onboarding
     await state.clear()
     userstore.set_role(cb.from_user.id, "driver")
     await cb.answer()
-    from handlers.common import contact_kb
-    await _edit_or_send(cb, DRIVER_INFO, contact_kb(), html_=True)
+    contact = contact_button()
+    kb = await onboarding.group_kb(bot, *([[contact]] if contact else []))
+    await _edit_or_send(cb, onboarding.group_desc() + "\n\n" + DRIVER_BROADCAST, kb, html_=True)
     await driver_cabinet.show_menu(cb.message, cb.from_user.id)
+    await onboarding.welcome_once(bot, cb.from_user.id, with_group=False)
 
 
 @router.message(Command("order"))
@@ -261,7 +289,7 @@ async def on_text_in_confirm(msg: Message):
 
 # ---------- Yuborish ----------
 @router.callback_query(F.data == "order:send", StateFilter(Order.confirm))
-async def on_send(cb: CallbackQuery, state: FSMContext):
+async def on_send(cb: CallbackQuery, state: FSMContext, bot: Bot):
     user, now = cb.from_user, time.time()
     wait = config.ORDER_COOLDOWN_SEC - (now - _last_order.get(user.id, 0))
     if wait > 0:
@@ -286,9 +314,27 @@ async def on_send(cb: CallbackQuery, state: FSMContext):
             "Haydovchi olgach, shu yerga xabar keladi va u siz bilan bog'lanadi.",
             parse_mode="HTML",
         )
+        from services import order_watch
+        order_watch.arm(bot, user.id, user.username, user.full_name, d)     # olinmasa — ogohlantirish
     else:
         _last_order.pop(user.id, None)
         await cb.message.edit_text("❌ Yuborib bo'lmadi. Birozdan keyin /order orqali qayta urinib ko'ring.")
+
+
+@router.callback_query(F.data.in_({"ow:resend", "ow:stop"}))
+async def on_order_watch(cb: CallbackQuery, bot: Bot):
+    from services import order_watch
+    if cb.data == "ow:resend":
+        text = await order_watch.resend(bot, cb.from_user.id)
+    else:
+        order_watch.stop(cb.from_user.id)
+        text = "Yaxshi, boshqa eslatmaymiz. Yangi buyurtma: /order"
+    await cb.answer()
+    try:
+        await cb.message.edit_reply_markup(reply_markup=None)
+    except AiogramError:
+        pass
+    await cb.message.answer(text)
 
 
 @router.callback_query(F.data == "order:send")

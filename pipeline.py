@@ -377,6 +377,11 @@ async def _chat_worker(bot: Bot, chat_q: asyncio.Queue):
             await _global_slot()
             sent_msg = await _deliver(bot, item)
             stats["sent"] += 1
+            try:
+                from database import crud
+                crud.bump("sent")                   # haydovchilarga haftalik hisobot uchun
+            except Exception as e:                  # hisoblagich xatosi yetkazishni buzmasin
+                log.warning("daily_counts: %s", e)
             from services import health
             health.record_sent()
             if item.mention and sent_msg is not None:     # qo'shimcha: userbot mention reply (xatosi e'longa ta'sir qilmaydi)

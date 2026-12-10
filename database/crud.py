@@ -135,6 +135,149 @@ def use_trial(user_id: int, now: float | None = None):
                    (user_id, time.time() if now is None else now))
 
 
+# ---------- taklif (referal) va yangi haydovchi bonusi ----------
+def add_referral(invitee: int, referrer: int, now: float | None = None) -> bool:
+    """Birinchi taklif qiluvchi qoladi. True = yozildi."""
+    cur = conn().execute("INSERT OR IGNORE INTO referrals(invitee, referrer, created_at) VALUES (?,?,?)",
+                         (invitee, referrer, time.time() if now is None else now))
+    return cur.rowcount > 0
+
+
+def get_referral(invitee: int):
+    return conn().execute("SELECT * FROM referrals WHERE invitee=?", (invitee,)).fetchone()
+
+
+def mark_referral_rewarded(invitee: int, now: float | None = None) -> bool:
+    cur = conn().execute("UPDATE referrals SET rewarded_at=? WHERE invitee=? AND rewarded_at IS NULL",
+                         (time.time() if now is None else now, invitee))
+    return cur.rowcount > 0
+
+
+def referral_counts(referrer: int) -> tuple[int, int]:
+    """(havola orqali kelganlar, akkaunt ulaganlar — bonus berilganlar)."""
+    row = conn().execute("SELECT COUNT(*), COUNT(rewarded_at) FROM referrals WHERE referrer=?",
+                         (referrer,)).fetchone()
+    return row[0], row[1]
+
+
+def top_referrers(limit: int = 10) -> list:
+    return conn().execute(
+        "SELECT r.referrer, u.username, u.full_name, COUNT(*) AS joined, COUNT(r.rewarded_at) AS active "
+        "FROM referrals r LEFT JOIN users u ON u.user_id=r.referrer "
+        "GROUP BY r.referrer ORDER BY active DESC, joined DESC LIMIT ?", (limit,)).fetchall()
+
+
+def welcome_used(user_id: int, tg_user_id: int | None) -> bool:
+    """Bu bot foydalanuvchisi yoki shu Telegram akkaunt bonusni oldin olganmi."""
+    row = conn().execute("SELECT 1 FROM welcome_bonus WHERE user_id=? OR (tg_user_id IS NOT NULL AND tg_user_id=?)",
+                         (user_id, tg_user_id)).fetchone()
+    return row is not None
+
+
+def use_welcome(user_id: int, tg_user_id: int | None, now: float | None = None):
+    conn().execute("INSERT OR IGNORE INTO welcome_bonus(user_id, tg_user_id, ts) VALUES (?,?,?)",
+                   (user_id, tg_user_id, time.time() if now is None else now))
+
+
+# ---------- kunlik hisoblagichlar ----------
+def _day(now: float | None = None) -> str:
+    return time.strftime("%Y-%m-%d", time.localtime(time.time() if now is None else now))
+
+
+def bump(key: str, n: int = 1, now: float | None = None):
+    conn().execute("INSERT INTO daily_counts(day, key, n) VALUES (?,?,?) "
+                   "ON CONFLICT(day, key) DO UPDATE SET n = n + excluded.n", (_day(now), key, n))
+
+
+def count_since(key: str, since: float, until: float | None = None) -> int:
+    row = conn().execute("SELECT COALESCE(SUM(n), 0) FROM daily_counts WHERE key=? AND day>=? AND day<?",
+                         (key, _day(since), _day(until) if until else "9999")).fetchone()
+    return row[0]
+
+
+# ---------- obuna eslatmalari ----------
+def subs_ending(now: float, within: float):
+    """Obunasi [now, now+within] oralig'ida tugaydigan (cheksiz emas, blokda emas) foydalanuvchilar."""
+    return conn().execute("SELECT * FROM users WHERE sub_unlimited=0 AND is_blocked=0 AND sub_until>? AND sub_until<=?",
+                          (now, now + within)).fetchall()
+
+
+def subs_ended(now: float, within: float):
+    return conn().execute("SELECT * FROM users WHERE sub_unlimited=0 AND is_blocked=0 AND sub_until<=? AND sub_until>?",
+                          (now, now - within)).fetchall()
+
+
+def notice_sent(user_id: int, sub_until: float, kind: str) -> bool:
+    """True = yangi yozildi (hali yuborilmagan edi)."""
+    cur = conn().execute("INSERT OR IGNORE INTO sub_notices(user_id, sub_until, kind) VALUES (?,?,?)",
+                         (user_id, sub_until, kind))
+    return cur.rowcount > 0
+
+
+def in_closed_group(user_id: int) -> bool:
+    return conn().execute("SELECT 1 FROM group_members WHERE user_id=? AND kicked_at IS NULL",
+                          (user_id,)).fetchone() is not None
+
+
+# ---------- manba (qayerdan kelgan) ----------
+def set_source(user_id: int, source: str, now: float | None = None):
+    conn().execute("INSERT OR IGNORE INTO user_source(user_id, source, ts) VALUES (?,?,?)",
+                   (user_id, source, time.time() if now is None else now))
+
+
+def source_stats(since: float = 0) -> list:
+    """(manba, kelganlar, haydovchi bo'lganlar, akkaunt ulaganlar) — ko'pidan ozigacha."""
+    return conn().execute(
+        "SELECT s.source, COUNT(*) AS n, SUM(u.role='driver') AS drivers, COUNT(us.user_id) AS sessions "
+        "FROM user_source s LEFT JOIN users u ON u.user_id=s.user_id "
+        "LEFT JOIN user_sessions us ON us.user_id=s.user_id WHERE s.ts>=? "
+        "GROUP BY s.source ORDER BY n DESC", (since,)).fetchall()
+
+
+# ---------- rassilka footeri (bot reklamasi qatori) ----------
+def get_text(key: str, default: str = "") -> str:
+    row = conn().execute("SELECT value FROM bot_texts WHERE key=?", (key,)).fetchone()
+    return row[0] if row else default
+
+
+def set_text(key: str, value: str | None):
+    if value is None:
+        conn().execute("DELETE FROM bot_texts WHERE key=?", (key,))
+    else:
+        conn().execute("INSERT INTO bot_texts(key, value) VALUES (?,?) "
+                       "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, value))
+
+
+def footer_optout(user_id: int) -> bool:
+    return conn().execute("SELECT 1 FROM footer_optout WHERE user_id=?", (user_id,)).fetchone() is not None
+
+
+def set_footer_optout(user_id: int, off: bool):
+    if off:
+        conn().execute("INSERT OR IGNORE INTO footer_optout(user_id) VALUES (?)", (user_id,))
+    else:
+        conn().execute("DELETE FROM footer_optout WHERE user_id=?", (user_id,))
+
+
+def footer_post(user_id: int, chat_id: int):
+    return conn().execute("SELECT * FROM footer_posts WHERE user_id=? AND chat_id=?", (user_id, chat_id)).fetchone()
+
+
+def set_footer_post(user_id: int, chat_id: int, msg_id: int | None):
+    conn().execute("INSERT INTO footer_posts(user_id, chat_id, msg_id) VALUES (?,?,?) "
+                   "ON CONFLICT(user_id, chat_id) DO UPDATE SET msg_id=excluded.msg_id", (user_id, chat_id, msg_id))
+
+
+def block_footer(user_id: int, chat_id: int):
+    conn().execute("INSERT INTO footer_posts(user_id, chat_id, msg_id, blocked) VALUES (?,?,NULL,1) "
+                   "ON CONFLICT(user_id, chat_id) DO UPDATE SET msg_id=NULL, blocked=1", (user_id, chat_id))
+
+
+def footer_blocked_count(user_id: int) -> int:
+    return conn().execute("SELECT COUNT(*) FROM footer_posts WHERE user_id=? AND blocked=1",
+                          (user_id,)).fetchone()[0]
+
+
 def sub_left(user_id: int, now: float | None = None) -> float | None:
     """Obuna tugashiga necha soniya qoldi. None = cheksiz, 0 = yo'q/tugagan."""
     now = time.time() if now is None else now
@@ -281,6 +424,7 @@ def record_post(user_id: int, chat_id: int, now: float | None = None):
     c = conn()
     c.execute("INSERT INTO post_log(user_id, chat_id, ts) VALUES (?,?,?)", (user_id, chat_id, now))
     c.execute("DELETE FROM post_log WHERE ts < ?", (now - 2 * DAY,))
+    bump(f"post:{user_id}", 1, now)                 # haftalik hisobot uchun (post_log 2 kunda tozalanadi)
 
 
 def last_post(user_id: int, chat_id: int) -> int | None:
@@ -419,4 +563,6 @@ def counts(now: float | None = None) -> dict:
         "subscribed": one("SELECT COUNT(*) FROM users WHERE sub_unlimited=1 OR sub_until>?", now),
         "sessions": one("SELECT COUNT(*) FROM user_sessions"),
         "posts_24h": one("SELECT COUNT(*) FROM post_log WHERE ts>=?", now - DAY),
+        "referrals": one("SELECT COUNT(*) FROM referrals"),
+        "referrals_active": one("SELECT COUNT(*) FROM referrals WHERE rewarded_at IS NOT NULL"),
     }

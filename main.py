@@ -128,6 +128,8 @@ async def on_take(cb: CallbackQuery, bot: Bot):
     if passenger is None:
         await cb.answer("Siz oldingiz!")
         return
+    from services import order_watch
+    order_watch.taken(passenger)            # "topilmadi" ogohlantirishi endi kerak emas
     route = next((x[1:].strip() for x in (cb.message.text or "").splitlines() if x.startswith("📍")), "")
     if await relay.connect(bot, who.id, passenger, route, name):
         await cb.answer("Siz oldingiz! Yo'lovchiga botda yozishingiz mumkin.")
@@ -338,7 +340,9 @@ async def main():
     asyncio.create_task(order_contact.purge_loop())     # #Order yozuvlari muddati o'tgach o'chiriladi (har rejimda)
     from services import health as _health
     asyncio.create_task(_health.watchdog(bot))          # muammo bo'lsa adminlarga o'zi xabar beradi
-    asyncio.create_task(membership.loop(bot))           # yopiq guruh: sinov/obuna eslatmasi va to'lovsizni chiqarish
+    asyncio.create_task(membership.loop(bot))
+    from services import engagement
+    asyncio.create_task(engagement.loop(bot))           # obuna tugashi eslatmasi + dushanba haftalik hisobot           # yopiq guruh: sinov/obuna eslatmasi va to'lovsizni chiqarish
     if config.MODE in ("userbot", "both"):
         tasks.append(asyncio.create_task(run_userbot()))
 

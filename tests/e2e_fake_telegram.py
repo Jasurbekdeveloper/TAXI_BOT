@@ -662,6 +662,28 @@ async def run():
     check("akkaunt ulandi, sessiya shifrlangan holda saqlandi",
           row and row["session_enc"] != "SESSION-STR" and _crypto.decrypt(row["session_enc"]) == "SESSION-STR"
           and _mgr.is_connected(DRV) and any("Akkaunt ulandi" in x[1] for x in r), (row and dict(row), r))
+    check("yangi haydovchiga 7 kun bepul rassilka", _crud.has_access(DRV) and any("7 kun bepul" in x[1] for x in r), r)
+    _crud.revoke_subscription(DRV)          # quyidagi "ruxsatsiz" tekshiruvlar uchun
+
+    # Taklif havolasi: yangi odam ?start=ref_<DRV> bilan kiradi -> yoziladi, haydovchi kabineti ochiladi
+    NEWD = 7101
+    nchat = {"id": NEWD, "type": "private", "first_name": "Yangi"}
+    await step(msg(f"/start ref_{DRV}", chat=nchat, user=U(NEWD, "Yangi"))); r = new()
+    ref = _crud.get_referral(NEWD)
+    check("taklif havolasi: yangi odam yozildi va kabinet ochildi",
+          ref and ref["referrer"] == DRV and any("taklif qildi" in x[1] for x in r)
+          and any("Haydovchi kabineti" in x[1] for x in r) and _crud.get_role(NEWD) == "driver", (ref, r))
+    SRCU = 7102
+    await step(msg("/start src_qr_stiker", chat={"id": SRCU, "type": "private", "first_name": "Q"}, user=U(SRCU, "Q")))
+    r = new()
+    src = _crud.conn().execute("SELECT source FROM user_source WHERE user_id=?", (SRCU,)).fetchone()
+    check("manba havolasi: yozildi, oddiy /start (rol tanlash) chiqdi",
+          src and src[0] == "qr_stiker" and any("Siz kimsiz" in x[1] for x in r), (src and src[0], r))
+    await step(msg(f"/start ref_{NEWD}", chat=DV, user=U(DRV))); new()
+    check("taklif havolasi: eski foydalanuvchi hisoblanmaydi", _crud.get_referral(DRV) is None)
+    await step(msg(dc.BTN_INVITE, chat=DV, user=U(DRV))); r = new()
+    check("👥 taklif tugmasi: shaxsiy havola va hisob", r and f"?start=ref_{DRV}" in r[-1][1]
+          and "Siz taklif qilganlar: 1" in r[-1][1], r)
 
     await step(msg(dc.BTN_GROUPS, chat=DV, user=U(DRV))); r = new()
     check("guruhlar sahifalangan ro'yxatda, yopiq guruh chiqmaydi",

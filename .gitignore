@@ -25,3 +25,11 @@ id_ed25519*
 
 # #Order mijoz ma'lumotlari (telefon, ID) - maxfiy
 order_contacts.db*
+media/
+
+# Video yo'riqnoma ovoz fayllari (katta, kod emas)
+voice/
+tools/driver_video/voice/
+tools/driver_video/tts_cache/
+*.mp4
+*.wav

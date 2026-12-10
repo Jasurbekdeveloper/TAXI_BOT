@@ -125,6 +125,65 @@ CREATE TABLE IF NOT EXISTS member_trials (
     ts       REAL NOT NULL
 );
 
+-- Taklif (referal): kim kimni ?start=ref_<id> havolasi bilan olib keldi. Bir odam — bitta taklif qiluvchi
+CREATE TABLE IF NOT EXISTS referrals (
+    invitee      INTEGER PRIMARY KEY,
+    referrer     INTEGER NOT NULL,
+    created_at   REAL NOT NULL,
+    rewarded_at  REAL                         -- taklif qiluvchiga bonus berilgan vaqt. NULL = hali akkaunt ulamagan
+);
+CREATE INDEX IF NOT EXISTS idx_referrals_referrer ON referrals(referrer);
+
+-- Yangi haydovchiga akkaunt ulaganda bir martalik bepul rassilka (bot foydalanuvchisi va TG akkaunt bo'yicha)
+CREATE TABLE IF NOT EXISTS welcome_bonus (
+    user_id     INTEGER PRIMARY KEY,
+    tg_user_id  INTEGER,
+    ts          REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_welcome_tg ON welcome_bonus(tg_user_id);
+
+-- Rassilka e'loni ostidagi reklama qatori (footer): qaysi postda bor edi va qaysi guruhda taqiqlangan
+CREATE TABLE IF NOT EXISTS footer_posts (
+    user_id  INTEGER NOT NULL,
+    chat_id  INTEGER NOT NULL,
+    msg_id   INTEGER,                         -- footerli oxirgi post. NULL = oxirgisi footersiz edi
+    blocked  INTEGER NOT NULL DEFAULT 0,      -- 1 = guruh footerli postni o'chirdi, bu guruhga endi qo'shilmaydi
+    PRIMARY KEY (user_id, chat_id)
+);
+-- Footerni o'chirib qo'ygan haydovchilar
+CREATE TABLE IF NOT EXISTS footer_optout (
+    user_id  INTEGER PRIMARY KEY
+);
+-- Kunlik hisoblagichlar (haftalik hisobot uchun; post_log 2 kunda tozalanadi, bu esa saqlanadi)
+CREATE TABLE IF NOT EXISTS daily_counts (
+    day   TEXT NOT NULL,                      -- YYYY-MM-DD (mahalliy vaqt)
+    key   TEXT NOT NULL,                      -- "sent" (yopiq guruhga tushgan yo'lovchi e'loni) | "post:<user_id>"
+    n     INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (day, key)
+);
+-- Obuna eslatmalari: qaysi muddat uchun qaysi eslatma yuborilgan (takrorlanmasin)
+CREATE TABLE IF NOT EXISTS sub_notices (
+    user_id    INTEGER NOT NULL,
+    sub_until  REAL NOT NULL,
+    kind       TEXT NOT NULL,                 -- "soon" (1 kun qoldi) | "ended"
+    PRIMARY KEY (user_id, sub_until, kind)
+);
+-- Foydalanuvchi botga qayerdan kelgan (?start=src_<nom>, ref, order, driver, direct)
+CREATE TABLE IF NOT EXISTS user_source (
+    user_id  INTEGER PRIMARY KEY,
+    source   TEXT NOT NULL,
+    ts       REAL NOT NULL
+);
+-- Yo'riqnoma videosi avtomatik ko'rsatilgan haydovchilar (bir marta)
+CREATE TABLE IF NOT EXISTS guide_seen (
+    user_id  INTEGER PRIMARY KEY
+);
+-- Matnli sozlamalar (footer matni va h.k.)
+CREATE TABLE IF NOT EXISTS bot_texts (
+    key    TEXT PRIMARY KEY,
+    value  TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS bot_settings (
     key    TEXT PRIMARY KEY,
     value  TEXT NOT NULL
@@ -142,6 +201,11 @@ DEFAULT_SETTINGS = {
     "order_ttl_hours": 3,
     "member_control": 0,        # 1 = yopiq guruhga kirgan to'lovsiz haydovchi sinovdan keyin chiqariladi
     "trial_days": 3,            # yopiq guruhga birinchi kirganda beriladigan bepul kunlar
+    "welcome_days": 7,          # yangi haydovchi akkaunt ulaganda bepul rassilka (kun). 0 = yo'q
+    "ref_bonus_days": 7,        # taklif qilgan haydovchiga, taklif qilingani akkaunt ulaganda (kun). 0 = yo'q
+    "order_wait_min": 15,       # bot buyurtmasini shuncha daqiqada hech kim olmasa yo'lovchiga xabar. 0 = o'chiq
+    "ad_footer_on": 1,         # rassilka e'loni ostiga bot reklamasi qatori. 0 = o'chiq
+    "ad_footer_every": 3,       # har nechanchi siklda qo'shiladi (1 = har safar)
     "drivers_chat_id": 0,       # asosiy yopiq guruh (admin paneldan). 0 = .env dagi DRIVERS_CHAT_ID       # username'siz mijoz ma'lumoti (#Order_N) necha soat saqlanadi
 }
 
@@ -157,6 +221,9 @@ def conn() -> sqlite3.Connection:
         _conn.execute("PRAGMA journal_mode = WAL")
         _conn.executescript(SCHEMA)
         _migrate_json(_conn)
+        # Bonus tizimidan oldin akkaunt ulaganlar "yangi" emas: qayta ulasa bepul kun berilmaydi
+        _conn.execute("INSERT OR IGNORE INTO welcome_bonus(user_id, tg_user_id, ts) "
+                      "SELECT user_id, tg_user_id, ? FROM user_sessions", (time.time(),))
     return _conn
 
 

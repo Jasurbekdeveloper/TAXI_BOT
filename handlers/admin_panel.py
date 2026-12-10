@@ -48,6 +48,10 @@ class Adm(StatesGroup):
     donor_target = State()
     main_chat = State()
     bugs_chat = State()
+    footer_text = State()
+    onb_video = State()
+    onb_link = State()
+    onb_desc = State()
 
 
 def is_admin(user_id: int) -> bool:
@@ -69,6 +73,9 @@ def _main_kb():
         [B(text="⚙️ Tizim sozlamalari", callback_data="ap:settings")],
         [B(text="🕵️‍♂️ Donor guruhlar (Parser)", callback_data="ap:donors")],
         [B(text="📢 Umumiy xabarnoma", callback_data="ap:bcast")],
+        [B(text="👥 Taklif: xabarnoma va reyting", callback_data="ap:ref")],
+        [B(text="🎬 Yo'riqnoma video va guruh havolasi", callback_data="ap:onb")],
+        [B(text="📈 Manbalar: qayerdan kelishdi", callback_data="ap:src")],
     )
 
 
@@ -134,6 +141,7 @@ def stats_text() -> str:
         f"{cov_line}"
         f"💳 Amaldagi obunalar: {c['subscribed']}\n"
         f"📤 24 soatda tarqatilgan e'lonlar: {c['posts_24h']}\n"
+        f"👥 Taklif havolasi orqali: {c['referrals']} (akkaunt ulagan: {c['referrals_active']})\n"
         f"🚨 Global Stop: {stop}\n\n"
         f"<b>Yo'lovchi e'lonlari (restartdan beri)</b>\n"
         f"ko'rildi: {s['seen']} · yo'lovchi: {s['passenger']} · haydovchi: {s['driver']}\n"
@@ -482,6 +490,11 @@ SETTINGS = {
     "broadcast_max_hours": ("Rassilka avtomatik o'chishi (soat, 0 = cheklovsiz)", 0, 168),
     "member_control": ("Guruh nazorati: to'lovsizni chiqarish (1 = yoqiq, 0 = o'chiq)", 0, 1),
     "trial_days": ("Yopiq guruhga kirganda bepul sinov (kun)", 0, 30),
+    "welcome_days": ("Yangi haydovchi akkaunt ulaganda bepul rassilka (kun)", 0, 60),
+    "ref_bonus_days": ("Haydovchi taklif qilganga bonus (kun)", 0, 60),
+    "order_wait_min": ("Buyurtma olinmasa yo'lovchiga xabar (daqiqa, 0 = o'chiq)", 0, 180),
+    "ad_footer_on": ("Rassilka e'loni ostida bot reklamasi (1 = yoqiq, 0 = o'chiq)", 0, 1),
+    "ad_footer_every": ("Reklama qatori har nechanchi siklda (1 = har safar)", 1, 10),
 }
 
 
@@ -495,8 +508,11 @@ def settings_view():
     lines.append(f"• Xatolar guruhi: <code>{crud.get_setting('bugs_chat_id') or 'tanlanmagan'}</code>")
     gap = crud.get_setting("min_gap_sec")
     lines.append(f"\nGuruhlar orasida tasodifiy pauza: {gap}–{gap + 7} s")
+    from services import ad_footer
+    lines.append(f"📣 Reklama qatori matni: <code>{html.escape(ad_footer.template())}</code>")
     lines.append(f"🚨 Global Stop: <b>{'YOQILGAN' if stop else 'o‘chiq'}</b>")
     kb = [[B(text=f"✏️ {t[:40]}", callback_data=f"ap:set:{k}")] for k, (t, _, _) in SETTINGS.items()]
+    kb.append([B(text="📣 Reklama qatori matnini o'zgartirish", callback_data="ap:footer")])
     kb.append([B(text="🎯 Asosiy yopiq guruhni almashtirish", callback_data="ap:mainchat")])
     kb.append([B(text="🐞 Xatolar guruhi", callback_data="ap:bugschat")])
     kb.append([B(text="✅ Global Stop'ni o'chirish" if stop else "🚨 Global Stop", callback_data="ap:gstop")])
@@ -535,6 +551,35 @@ async def on_setting_value(msg: Message, state: FSMContext):
         await msg.answer(f"❌ {lo} dan {hi} gacha butun son yuboring. Bekor: /cancel")
         return
     crud.set_setting(key, int(raw))
+    await state.clear()
+    text, kb = settings_view()
+    await msg.answer("✅ Saqlandi\n\n" + text, parse_mode="HTML", reply_markup=kb)
+
+
+@router.callback_query(F.data == "ap:footer")
+async def on_footer_text(cb: CallbackQuery, state: FSMContext):
+    from services import ad_footer
+    await state.set_state(Adm.footer_text)
+    await cb.message.answer(
+        "📣 <b>Rassilka e'loni ostidagi reklama qatori</b>\n\n"
+        f"Hozir: <code>{html.escape(ad_footer.template())}</code>\n\n"
+        "Yangi matnni yuboring (bitta qisqa qator, 120 belgigacha):\n"
+        "• <code>{bot}</code> — bot @username'i\n"
+        "• <code>{ref}</code> — haydovchining shaxsiy taklif havolasi\n"
+        "• <code>-</code> — standart matnga qaytarish\n\n"
+        "⚠️ Havola (t.me/...) qo'shsangiz, ko'p guruhlar e'lonni o'chiradi yoki haydovchini chiqaradi. "
+        "@username xavfsizroq. Bekor: /cancel", parse_mode="HTML")
+    await cb.answer()
+
+
+@router.message(StateFilter(Adm.footer_text))
+async def on_footer_text_value(msg: Message, state: FSMContext):
+    from services import ad_footer
+    raw = " ".join((msg.text or "").split())
+    if not raw or len(raw) > 120:
+        await msg.answer("❌ 1–120 belgili bitta qator yuboring. Bekor: /cancel")
+        return
+    crud.set_text(ad_footer.TEXT_KEY, None if raw == "-" else raw)
     await state.clear()
     text, kb = settings_view()
     await msg.answer("✅ Saqlandi\n\n" + text, parse_mode="HTML", reply_markup=kb)
@@ -853,12 +898,213 @@ async def on_bcast_send(cb: CallbackQuery, state: FSMContext, bot: Bot):
     asyncio.create_task(_bcast_run(bot, cb.from_user.id, d["src_chat"], d["src_id"], ids))
 
 
-async def _bcast_run(bot: Bot, admin_id: int, src_chat: int, src_id: int, ids: list[int]):
+# ================= 9. Manbalar =================
+async def sources_view(bot: Bot, days: int):
+    import time as _t
+    from services import sources
+    since = _t.time() - days * 86400 if days else 0
+    rows = crud.source_stats(since)
+    uname = (await bot.me()).username
+    title = f"oxirgi {days} kun" if days else "hammasi"
+    lines = [f"📈 <b>Qayerdan kelishdi</b> ({title})", "",
+             "<code>manba — kelgan · haydovchi · akkaunt ulagan</code>"]
+    if not rows:
+        lines.append("hali ma'lumot yo'q")
+    names = {"direct": "to'g'ridan-to'g'ri", "ref": "taklif havolasi", "order": "buyurtma havolasi",
+             "driver": "haydovchi havolasi (QR/guruh)", "other": "boshqa"}
+    for r in rows:
+        lines.append(f"• <b>{html.escape(names.get(r['source'], r['source']))}</b> — {r['n']} · {r['drivers'] or 0}"
+                     f" · {r['sessions']}")
+    lines += ["", "<b>Yangi reklama uchun havola</b> — oxiriga o'z nomingizni yozing:",
+              f"<code>{sources.link(uname, 'NOM')}</code>",
+              "Masalan: <code>src_qr_stiker</code>, <code>src_termiz_guruh</code>, <code>src_instagram</code>. "
+              "Har joyga alohida nom bering — shu yerda qaysi biri ko'proq odam olib kelgani ko'rinadi.",
+              "Faqat botni birinchi marta ochganlar hisoblanadi (bu funksiya qo'shilgandan keyin)."]
+    kb = _kb([B(text=("• " if days == 7 else "") + "7 kun", callback_data="ap:src:7"),
+              B(text=("• " if days == 30 else "") + "30 kun", callback_data="ap:src:30"),
+              B(text=("• " if not days else "") + "Hammasi", callback_data="ap:src:0")], [BACK])
+    return "\n".join(lines), kb
+
+
+@router.callback_query(F.data.startswith("ap:src"))
+async def on_sources(cb: CallbackQuery, bot: Bot):
+    days = int(cb.data.split(":")[2]) if cb.data.count(":") == 2 else 30
+    text, kb = await sources_view(bot, days)
+    await _show(cb, text, kb)
+    await cb.answer()
+
+
+# ================= 8. Yo'riqnoma video va guruh havolasi =================
+def onboarding_view():
+    from services import onboarding as ob
+    fid = crud.get_text(ob.VIDEO_KEY)
+    video = ("✅ yuklangan" if fid else ("📁 serverdagi fayldan yuklanadi" if ob.LOCAL_VIDEO.is_file()
+                                       else "❌ yo'q"))
+    link = crud.get_text(ob.LINK_KEY)
+    auto = crud.get_text(ob.AUTO_LINK_KEY)
+    link_line = (html.escape(link) if link else (f"{html.escape(auto)} (bot yaratgan)" if auto
+                 else "yo'q — bot asosiy yopiq guruhda o'zi yaratishga urinadi (admin bo'lishi kerak)"))
+    text = ("🎬 <b>Yo'riqnoma video va haydovchilar guruhi</b>\n\n"
+            f"Video: {video}\n"
+            f"Guruh havolasi: {link_line}\n"
+            f"Tavsif: {'o‘zingiz yozgan' if crud.get_text(ob.DESC_KEY) else 'standart'}\n\n"
+            "Video haydovchiga bir marta avtomatik chiqadi (rol tanlaganda, taklif havolasi, /driver) va "
+            "«❓ Yordam» da doim. Guruh tugmasi video ostida va haydovchi tanlaganda chiqadi.\n\n"
+            "<b>Tavsif ko'rinishi:</b>\n" + ob.group_desc())
+    kb = _kb([B(text="🎬 Videoni yuklash / almashtirish", callback_data="ap:onb:video")],
+             [B(text="🔗 Guruh havolasi", callback_data="ap:onb:link"),
+              B(text="✏️ Tavsif", callback_data="ap:onb:desc")],
+             [B(text="👁 O'zimga ko'rsatish", callback_data="ap:onb:test")],
+             *([[B(text="🗑 Videoni o'chirish", callback_data="ap:onb:delvideo")]] if fid else []),
+             [BACK])
+    return text, kb
+
+
+@router.callback_query(F.data == "ap:onb")
+async def on_onb(cb: CallbackQuery, state: FSMContext):
+    await state.clear()
+    text, kb = onboarding_view()
+    await _show(cb, text, kb)
+    await cb.answer()
+
+
+@router.callback_query(F.data.startswith("ap:onb:"))
+async def on_onb_action(cb: CallbackQuery, state: FSMContext, bot: Bot):
+    from services import onboarding as ob
+    act = cb.data[7:]
+    if act == "video":
+        await state.set_state(Adm.onb_video)
+        await cb.message.answer("🎬 Yo'riqnoma videoni shu yerga yuboring (video sifatida, 50 MB gacha). Bekor: /cancel")
+    elif act == "link":
+        await state.set_state(Adm.onb_link)
+        await cb.message.answer("🔗 Haydovchilar guruhi havolasini yuboring: <code>https://t.me/+…</code> yoki "
+                                "<code>https://t.me/guruh</code>.\n<code>-</code> — o'chirish (bot o'zi yaratadi). "
+                                "Bekor: /cancel", parse_mode="HTML")
+    elif act == "desc":
+        await state.set_state(Adm.onb_desc)
+        await cb.message.answer("✏️ Guruh tavsifini yuboring (haydovchiga havola bilan birga chiqadi, 600 belgigacha). "
+                                "<code>-</code> — standart matnga qaytish. Bekor: /cancel", parse_mode="HTML")
+    elif act == "test":
+        if not await ob.send_video(bot, cb.from_user.id):
+            kb = await ob.group_kb(bot)
+            await cb.message.answer(ob.group_desc(), parse_mode="HTML", reply_markup=kb)
+    elif act == "delvideo":
+        crud.set_text(ob.VIDEO_KEY, None)
+        text, kb = onboarding_view()
+        await _show(cb, text, kb)
+    await cb.answer()
+
+
+@router.message(StateFilter(Adm.onb_video))
+async def on_onb_video(msg: Message, state: FSMContext):
+    from services import onboarding as ob
+    v = msg.video or (msg.document if msg.document and (msg.document.mime_type or "").startswith("video") else None)
+    if v is None:
+        await msg.answer("Video yuboring. Bekor: /cancel")
+        return
+    crud.set_text(ob.VIDEO_KEY, v.file_id)
+    await state.clear()
+    text, kb = onboarding_view()
+    await msg.answer("✅ Video saqlandi\n\n" + text, parse_mode="HTML", reply_markup=kb, disable_web_page_preview=True)
+
+
+@router.message(StateFilter(Adm.onb_link))
+async def on_onb_link(msg: Message, state: FSMContext):
+    from services import onboarding as ob
+    raw = (msg.text or "").strip()
+    if raw == "-":
+        crud.set_text(ob.LINK_KEY, None)
+    elif re.fullmatch(r"(https?://)?(t\.me|telegram\.me)/\S+", raw):
+        crud.set_text(ob.LINK_KEY, raw if raw.startswith("http") else "https://" + raw)
+    else:
+        await msg.answer("❌ t.me havola yuboring (masalan https://t.me/+AbCd…) yoki <code>-</code>. Bekor: /cancel",
+                         parse_mode="HTML")
+        return
+    await state.clear()
+    text, kb = onboarding_view()
+    await msg.answer("✅ Saqlandi\n\n" + text, parse_mode="HTML", reply_markup=kb, disable_web_page_preview=True)
+
+
+@router.message(StateFilter(Adm.onb_desc))
+async def on_onb_desc(msg: Message, state: FSMContext):
+    from services import onboarding as ob
+    raw = (msg.html_text if msg.text else "").strip()
+    if not raw or len(raw) > 600:
+        await msg.answer("❌ 1–600 belgili matn yuboring yoki <code>-</code>. Bekor: /cancel", parse_mode="HTML")
+        return
+    crud.set_text(ob.DESC_KEY, None if raw == "-" else raw)
+    await state.clear()
+    text, kb = onboarding_view()
+    await msg.answer("✅ Saqlandi\n\n" + text, parse_mode="HTML", reply_markup=kb, disable_web_page_preview=True)
+
+
+# ================= 7. Taklif (referal) =================
+def invite_broadcast_text() -> str:
+    d = crud.get_setting("ref_bonus_days")
+    n = crud.get_setting("welcome_days")
+    return ("🚕 <b>Hurmatli haydovchi!</b>\n\n"
+            "Bot orqali har kuni yo'lovchi e'lonlari yig'ilmoqda. Tanish haydovchilaringizni ham taklif qiling:\n\n"
+            + (f"🎁 Har bir qo'shilgan haydovchi uchun sizga <b>+{d} kun bepul obuna</b>.\n" if d > 0 else "")
+            + (f"🎁 Yangi haydovchiga esa <b>{n} kun bepul rassilka</b>.\n" if n > 0 else "")
+            + "\n👇 Shaxsiy havolangizni olish uchun tugmani bosing.")
+
+
+INVITE_KB = InlineKeyboardMarkup(inline_keyboard=[[B(text="👥 Mening taklif havolam", callback_data="dc:invite")]])
+
+
+def referral_view() -> str:
+    c = crud.counts()
+    lines = ["👥 <b>Taklif tizimi</b>", "",
+             f"Havola orqali kirganlar: <b>{c['referrals']}</b> · akkaunt ulaganlar: <b>{c['referrals_active']}</b>",
+             f"Bonus: taklif qilganga +{crud.get_setting('ref_bonus_days')} kun, "
+             f"yangi haydovchiga {crud.get_setting('welcome_days')} kun (⚙️ Sozlamalarda o'zgaradi)", "",
+             "<b>Eng faol taklif qiluvchilar</b>"]
+    top = crud.top_referrers(10)
+    if not top:
+        lines.append("hali yo'q")
+    for i, r in enumerate(top, 1):
+        who = f"@{r['username']}" if r["username"] else html.escape(r["full_name"] or str(r["referrer"]))
+        lines.append(f"{i}. {who} (<code>{r['referrer']}</code>) — ulagan: {r['active']}, kirgan: {r['joined']}")
+    lines += ["", "Pastdagi tugma haydovchilarga tayyor xabarnomani ko'rsatadi (avval ko'rib, keyin yuborasiz)."]
+    return "\n".join(lines)
+
+
+@router.callback_query(F.data == "ap:ref")
+async def on_ref(cb: CallbackQuery):
+    await _show(cb, referral_view(), _kb([B(text="📢 Haydovchilarga taklif xabarnomasi", callback_data="ap:refb")],
+                                         [BACK]))
+    await cb.answer()
+
+
+@router.callback_query(F.data == "ap:refb")
+async def on_ref_bcast_preview(cb: CallbackQuery):
+    n = len(crud.all_user_ids("driver"))
+    await cb.message.answer(invite_broadcast_text(), parse_mode="HTML", reply_markup=INVITE_KB)
+    await cb.message.answer(f"☝️ Shu xabar <b>{n}</b> ta haydovchiga yuborilsinmi?", parse_mode="HTML",
+                            reply_markup=_kb([B(text=f"✅ Ha, {n} kishiga yuborish", callback_data="ap:refb_go")],
+                                             [B(text="❌ Bekor", callback_data="ap:menu")]))
+    await cb.answer()
+
+
+@router.callback_query(F.data == "ap:refb_go")
+async def on_ref_bcast_go(cb: CallbackQuery, bot: Bot):
+    ids = crud.all_user_ids("driver")
+    await _show(cb, f"📢 Taklif xabarnomasi: {len(ids)} haydovchiga yuborilmoqda...", None)
+    await cb.answer()
+    asyncio.create_task(_bcast_run(bot, cb.from_user.id, 0, 0, ids,
+                                   text=invite_broadcast_text(), kb=INVITE_KB))
+
+
+async def _bcast_run(bot: Bot, admin_id: int, src_chat: int, src_id: int, ids: list[int],
+                     text: str | None = None, kb: InlineKeyboardMarkup | None = None):
     ok = fail = 0
     for uid in ids:
         for _ in range(2):
             try:
-                await bot.copy_message(uid, src_chat, src_id)
+                if text is not None:
+                    await bot.send_message(uid, text, parse_mode="HTML", reply_markup=kb)
+                else:
+                    await bot.copy_message(uid, src_chat, src_id)
                 ok += 1
             except TelegramRetryAfter as e:
                 await asyncio.sleep(e.retry_after)

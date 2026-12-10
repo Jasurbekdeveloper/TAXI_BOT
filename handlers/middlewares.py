@@ -21,6 +21,8 @@ class TrackUsers(BaseMiddleware):
         if user is None or chat is None or chat.type != "private" or user.is_bot:
             return await handler(event, data)
         try:
+            # taklif havolasi faqat botda yangi odam uchun hisoblanadi — tekshiruv bazaga yozishdan OLDIN
+            data["is_new_user"] = crud.get_user(user.id) is None
             crud.touch_user(user.id, user.username, user.full_name)
             blocked = crud.is_blocked(user.id) and user.id not in config.ADMIN_IDS
         except Exception as e:          # baza xatosi botni to'xtatmasin

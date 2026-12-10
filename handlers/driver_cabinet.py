@@ -20,6 +20,7 @@ from database import crud
 from handlers.common import contact_kb
 from nlp import normalize
 from services import ad_format
+from services import onboarding, referral
 from services import userbot_auth as auth
 from services.broadcaster import manager
 
@@ -40,6 +41,7 @@ BTN_REPORT = "📊 Hisobot"
 BTN_ACCOUNT = "👤 Akkaunt"
 BTN_HELP = "❓ Yordam"
 BTN_ROLE = "⬅️ Rolni o'zgartirish"
+BTN_INVITE = "👥 Haydovchi taklif qilish"
 BTN_CANCEL = "❌ Bekor qilish"
 
 
@@ -73,7 +75,8 @@ HELP_TEXT = (
 # ---------- Ko'rinish ----------
 def _menu_kb(uid: int) -> ReplyKeyboardMarkup:
     if not manager.is_connected(uid):
-        rows = [[KeyboardButton(text=BTN_CONNECT)], [KeyboardButton(text=BTN_HELP), KeyboardButton(text=BTN_ROLE)]]
+        rows = [[KeyboardButton(text=BTN_CONNECT)], [KeyboardButton(text=BTN_INVITE)],
+                [KeyboardButton(text=BTN_HELP), KeyboardButton(text=BTN_ROLE)]]
     else:
         run = BTN_STOP if manager.is_running(uid) else BTN_START
         rows = [
@@ -81,7 +84,7 @@ def _menu_kb(uid: int) -> ReplyKeyboardMarkup:
             [KeyboardButton(text=run)],
             [KeyboardButton(text=BTN_INTERVAL), KeyboardButton(text=BTN_REPORT)],
             [KeyboardButton(text=BTN_ACCOUNT), KeyboardButton(text=BTN_HELP)],
-            [KeyboardButton(text=BTN_ROLE)],
+            [KeyboardButton(text=BTN_INVITE), KeyboardButton(text=BTN_ROLE)],
         ]
     return ReplyKeyboardMarkup(keyboard=rows, resize_keyboard=True)
 
@@ -116,11 +119,17 @@ async def on_driver_cmd(msg: Message, state: FSMContext):
     await state.clear()
     crud.set_role(msg.from_user.id, "driver")
     await show_menu(msg, msg.from_user.id)
+    await onboarding.welcome_once(msg.bot, msg.from_user.id)
 
 
 @router.message(F.text == BTN_HELP)
 async def on_help(msg: Message):
     await msg.answer(HELP_TEXT, parse_mode="HTML", reply_markup=_menu_kb(msg.from_user.id))
+    onboarding.mark_seen(msg.from_user.id)
+    if not await onboarding.send_video(msg.bot, msg.from_user.id):
+        kb = await onboarding.group_kb(msg.bot)
+        if kb:
+            await msg.answer(onboarding.group_desc(), parse_mode="HTML", reply_markup=kb)
 
 
 @router.message(F.text == BTN_ROLE)
@@ -306,6 +315,13 @@ async def _after_login_step(msg: Message, state: FSMContext, res: str, uid: int 
         await state.clear()
         crud.set_role(uid, "driver")
         await msg.answer("✅ Akkaunt ulandi! Endi «📋 Guruhlarni tanlash» ni bosing.")
+        try:
+            note = await referral.on_connected(msg.bot, uid)
+        except Exception as e:                  # bonus xatosi ulanishni buzmasin
+            log.error("Bonus/taklif xatosi %s: %s", uid, e)
+            note = None
+        if note:
+            await msg.answer(note, parse_mode="HTML")
         await show_menu(msg, uid)
     elif res == "password":
         await state.set_state(Auth.password)
@@ -635,6 +651,37 @@ async def on_report(msg: Message):
     await msg.answer("\n".join(lines), parse_mode="HTML", reply_markup=_menu_kb(uid))
 
 
+# ---------- Taklif ----------
+async def invite_view(bot, uid: int) -> tuple[str, InlineKeyboardMarkup]:
+    uname = (await bot.me()).username
+    url = referral.link(uname, uid)
+    days_ref = crud.get_setting("ref_bonus_days")
+    days_new = crud.get_setting("welcome_days")
+    text = ("👥 <b>Haydovchi taklif qiling</b>\n\n"
+            "Shaxsiy havolangizni tanish haydovchilarga yuboring:\n"
+            f"<code>{url}</code>\n\n"
+            + (f"🎁 Havola orqali kirib akkaunt ulagan har bir haydovchi uchun sizga <b>+{days_ref} kun</b> obuna.\n"
+               if days_ref > 0 else "")
+            + (f"🎁 Unga esa <b>{days_new} kun bepul rassilka</b>.\n" if days_new > 0 else "")
+            + f"\n📊 {referral.stats_line(uid)}")
+    kb = InlineKeyboardMarkup(inline_keyboard=[[B(text="📤 Ulashish", url=referral.share_url(uname, uid))]])
+    return text, kb
+
+
+@router.message(F.text == BTN_INVITE)
+async def on_invite(msg: Message):
+    text, kb = await invite_view(msg.bot, msg.from_user.id)
+    await msg.answer(text, parse_mode="HTML", reply_markup=kb, disable_web_page_preview=True)
+
+
+@router.callback_query(F.data == "dc:invite")
+async def on_invite_cb(cb: CallbackQuery):
+    """Admin xabarnomasidagi «👥 Mening taklif havolam» tugmasi."""
+    text, kb = await invite_view(cb.bot, cb.from_user.id)
+    await cb.message.answer(text, parse_mode="HTML", reply_markup=kb, disable_web_page_preview=True)
+    await cb.answer()
+
+
 # ---------- Akkaunt ----------
 @router.message(F.text == BTN_ACCOUNT)
 async def on_account(msg: Message):
@@ -648,9 +695,42 @@ async def on_account(msg: Message):
     await msg.answer(
         f"👤 <b>Ulangan akkaunt</b>\n{html.escape(row['tg_name'] or '')}"
         + (f" @{html.escape(row['tg_username'])}" if row["tg_username"] else "")
-        + f"\n📞 {masked}\nRuxsat: {crud.sub_text(crud.get_user(uid))}",
-        parse_mode="HTML", reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-            [B(text="🔌 Akkauntni uzish", callback_data="dc:logout")]]))
+        + f"\n📞 {masked}\nRuxsat: {crud.sub_text(crud.get_user(uid))}\n\n" + _footer_line(uid),
+        parse_mode="HTML", reply_markup=_account_kb(uid))
+
+
+def _footer_line(uid: int) -> str:
+    if not crud.get_setting("ad_footer_on"):
+        return ""
+    on = not crud.footer_optout(uid)
+    every = crud.get_setting("ad_footer_every")
+    line = (f"📣 E'lon ostidagi bot reklamasi: <b>{'yoqiq' if on else 'o‘chiq'}</b>"
+            + (f" (har {every}-siklda bir qator)" if on and every > 1 else ""))
+    blocked = crud.footer_blocked_count(uid)
+    if on and blocked:
+        line += f"\n   {blocked} ta guruh reklamani o'chirgani uchun u yerga qo'shilmaydi."
+    return line
+
+
+def _account_kb(uid: int) -> InlineKeyboardMarkup:
+    rows = []
+    if crud.get_setting("ad_footer_on"):
+        off = crud.footer_optout(uid)
+        rows.append([B(text="📣 Reklama qatorini yoqish" if off else "📣 Reklama qatorini o'chirish",
+                       callback_data="dc:footer")])
+    rows.append([B(text="🔌 Akkauntni uzish", callback_data="dc:logout")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+@router.callback_query(F.data == "dc:footer")
+async def on_footer_toggle(cb: CallbackQuery):
+    uid = cb.from_user.id
+    crud.set_footer_optout(uid, not crud.footer_optout(uid))
+    try:
+        await cb.message.edit_reply_markup(reply_markup=_account_kb(uid))
+    except TelegramAPIError:
+        pass
+    await cb.answer("📣 Reklama qatori " + ("o'chirildi" if crud.footer_optout(uid) else "yoqildi"))
 
 
 @router.callback_query(F.data == "dc:logout")

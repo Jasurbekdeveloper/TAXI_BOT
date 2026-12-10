@@ -30,7 +30,7 @@ from aiogram.exceptions import TelegramAPIError
 import config
 import routes
 from database import crud
-from services import crypto
+from services import ad_footer, crypto
 
 log = logging.getLogger(__name__)
 
@@ -67,6 +67,7 @@ def default_factory(session_str: str, receive_updates: bool = True):
 class Manager:
     def __init__(self):
         self.bot: Bot | None = None
+        self._bot_uname: str | None = None
         self.clients: dict[int, object] = {}        # HOZIR ulangan clientlar (kuzatuvchilar + vaqtinchalik)
         self.linked: set[int] = set()               # akkaunt ulangan (sessiya bazada) haydovchilar
         self.tg_ids: dict[int, int] = {}            # bot user_id -> Telegram akkaunt id
@@ -356,7 +357,7 @@ class Manager:
                 if crud.rounds_today(uid) >= config.BROADCAST_MAX_PER_DAY:
                     await self.sleep(600)       # kunlik limit: ertangi kunni kutamiz
                     continue
-                crud.start_round(uid)
+                round_no = crud.start_round(uid)
                 async with self.session(uid) as client:       # faqat sikl davomida ulanadi
                     if client is None:
                         if not self.is_connected(uid):        # sessiya o'lgan (revoke xabar bergan)
@@ -364,7 +365,7 @@ class Manager:
                         log.warning("Rassilka: akkaunt ulanmadi user=%s, keyingi siklda qayta uriniladi", uid)
                         ok, skipped = 0, []
                     else:
-                        ok, skipped = await self._round(uid, row["ad_text"], targets)
+                        ok, skipped = await self._round(uid, row["ad_text"], targets, round_no)
                 log.info("Rassilka user=%s: %d/%d guruh", uid, ok, len(targets))
                 if first or skipped:
                     msg = f"📤 Sikl tugadi: {ok}/{len(targets)} guruhga yuborildi."
@@ -390,9 +391,20 @@ class Manager:
             if self.tasks.get(uid) is asyncio.current_task():
                 self.tasks.pop(uid, None)
 
-    async def _round(self, uid: int, text: str, targets: list[tuple[int, str]]) -> tuple[int, list[str]]:
+    async def _bot_username(self) -> str | None:
+        if self._bot_uname is None and self.bot is not None:
+            try:
+                self._bot_uname = (await self.bot.me()).username
+            except Exception as e:
+                log.info("Bot username olinmadi: %s", e)
+        return self._bot_uname
+
+    async def _round(self, uid: int, text: str, targets: list[tuple[int, str]],
+                     round_no: int = 1) -> tuple[int, list[str]]:
         ok, skipped = 0, []
         gap = crud.get_setting("min_gap_sec")
+        footer = (ad_footer.render(await self._bot_username(), uid)
+                  if ad_footer.round_has_footer(uid, round_no) else None)
         for i, (cid, title) in enumerate(targets):
             client = self.clients.get(uid)
             if client is None:
@@ -402,10 +414,14 @@ class Manager:
             for attempt in (1, 2):
                 try:
                     if attempt == 1:
+                        await ad_footer.check_previous(client, uid, cid)
                         await self._delete_previous(uid, client, cid)
+                    use_footer = footer and not ad_footer.is_blocked(uid, cid)
+                    body = ad_footer.apply(text, footer) if use_footer else text
                     # parse_mode=None: haydovchi matnidagi * _ ` markdown deb buzilmasin
-                    sent = await client.send_message(cid, text, parse_mode=None, link_preview=False)
+                    sent = await client.send_message(cid, body, parse_mode=None, link_preview=False)
                     crud.set_last_post(uid, cid, getattr(sent, "id", None))
+                    crud.set_footer_post(uid, cid, getattr(sent, "id", None) if body != text else None)
                     crud.record_post(uid, cid)
                     ok += 1
                 except Exception as e:
